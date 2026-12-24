@@ -304,9 +304,44 @@ def open_it_ticket(
         "created_at": str(ticket["created_at"]),
     }
 
+_policy_retriever = None
 
-AVAILABLE_TOOLS = [get_employee_profile, request_access, open_it_ticket]
 
+def _get_policy_retriever():
+    """Lazy-initialize PolicyRetriever only when a policy search is actually requested."""
+    global _policy_retriever
+    if _policy_retriever is None:
+        from src.rag import PolicyRetriever
+
+        _policy_retriever = PolicyRetriever()
+    return _policy_retriever
+
+
+def search_it_policy(query: str) -> dict:
+    """Search the internal IT Helpdesk & Access Control policy (SLA, identity check, VPN, MFA, hardware, security).
+
+    Args:
+        query: Question or policy topic to look up in data/it_policy.md.
+    """
+    clean_query = (query or "").strip()
+    print(f"  [TOOL CALLED] search_it_policy(query='{clean_query}')")
+    if not clean_query:
+        return {"found": False, "results": [], "error": "Query cannot be empty."}
+
+    try:
+        hits = _get_policy_retriever().search(clean_query, top_k=2)
+    except Exception as exc:
+        return {"found": False, "results": [], "error": f"Policy search failed: {exc}"}
+
+    return {"found": bool(hits), "results": hits}
+
+
+AVAILABLE_TOOLS = [
+    get_employee_profile,
+    request_access,
+    open_it_ticket,
+    search_it_policy,
+]
 
 if __name__ == "__main__":
     reset_db()

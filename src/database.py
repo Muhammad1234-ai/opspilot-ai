@@ -203,6 +203,36 @@ def fetch_access_logs(limit: int = 20) -> list[dict]:
             )
             return cur.fetchall()
 
+def review_access_request(
+    log_id: int,
+    decision: str,
+    reviewer_note: str = "",
+) -> dict | None:
+    """Finalize a pending_security_approval access log as granted or denied."""
+    if decision not in ("granted", "denied"):
+        raise ValueError("Decision must be 'granted' or 'denied'.")
+
+    clean_note = (reviewer_note or "").replace("\n", " ").strip()[:200]
+    suffix = (
+        f" | Security Team review ({decision}): {clean_note}"
+        if clean_note
+        else f" | Security Team review: manually {decision}."
+    )
+
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE access_logs
+                SET decision = %s,
+                    reason = reason || %s
+                WHERE id = %s AND decision = 'pending_security_approval'
+                RETURNING id, emp_id, resource, decision, reason, created_at;
+                """,
+                (decision, suffix, log_id),
+            )
+            return cur.fetchone()
+
 
 if __name__ == "__main__":
     reset_db()

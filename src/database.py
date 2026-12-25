@@ -60,7 +60,7 @@ def get_connection():
 
 
 def init_db() -> None:
-    """Create employees, tickets, access_logs, and chat_messages tables if missing."""
+    """Create employees, tickets, access_logs, chat_messages, and request_metrics tables."""
     with get_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -118,6 +118,21 @@ def init_db() -> None:
                 ON chat_messages (session_id, id);
                 """
             )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS request_metrics (
+                    id SERIAL PRIMARY KEY,
+                    request_id VARCHAR(32) NOT NULL,
+                    session_id VARCHAR(64) NOT NULL,
+                    provider VARCHAR(100) NOT NULL,
+                    status_code INTEGER NOT NULL,
+                    latency_ms INTEGER NOT NULL,
+                    fallback_used BOOLEAN NOT NULL DEFAULT FALSE,
+                    error_message TEXT,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+                """
+            )
 
 
 def seed_data() -> None:
@@ -140,7 +155,7 @@ def reset_db() -> None:
     with get_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "TRUNCATE TABLE tickets, access_logs, chat_messages, employees "
+                "TRUNCATE TABLE tickets, access_logs, chat_messages, request_metrics, employees "
                 "RESTART IDENTITY CASCADE;"
             )
     seed_data()
@@ -347,17 +362,106 @@ def count_stored_sessions() -> int:
             return int(row["total"]) if row else 0
 
 
+def record_request_metric(
+    *,
+    request_id: str,
+    session_id: str,
+    provider: str,
+    status_code: int,
+    latency_ms: int,
+    fallback_used: bool = False,
+    error_message: str | None = None,
+) -> None:
+    """Store per-request AI execution telemetry in PostgreSQL."""
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO request_metrics (
+                    request_id, session_id, provider, status_code,
+                    latency_ms, fallback_used, error_message
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s);
+                """,
+                (
+                    request_id[:32],
+                    session_id[:64],
+                    provider[:100],
+                    status_code,
+                    max(0, int(latency_ms)),
+                    fallback_used,
+                    error_message[:300] if error_message else None,
+                ),
+            )
+
+
+def fetch_metrics_summary() -> dict:
+    """Compute aggregate latency, reliability, and fallback KPIs from request_metrics."""
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    COUNT(*)::INT AS total_requests,
+                    COUNT(*) FILTER (WHERE status_code < 400)::INT AS success_count,
+                    COUNT(*) FILTER (WHERE status_code >= 400)::INT AS error_count,
+                    COUNT(*) FILTER (WHERE fallback_used)::INT AS fallback_count,
+                    COALESCE(ROUND(AVG(latency_ms)::numeric)::INT, 0) AS avg_latency_ms,
+                    COALESCE(
+                        ROUND(
+                            (PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY latency_ms))::numeric
+                        )::INT,
+                        0
+                    ) AS p95_latency_ms
+                FROM request_metrics;
+                """
+            )
+            row = cur.fetchone() or {}
+
+    total = int(row.get("total_requests", 0))
+    success = int(row.get("success_count", 0))
+    success_rate = round((success / total) * 100.0, 1) if total > 0 else 100.0
+
+    return {
+        "total_requests": total,
+        "success_count": success,
+        "error_count": int(row.get("error_count", 0)),
+        "success_rate_pct": success_rate,
+        "fallback_count": int(row.get("fallback_count", 0)),
+        "avg_latency_ms": int(row.get("avg_latency_ms", 0)),
+        "p95_latency_ms": int(row.get("p95_latency_ms", 0)),
+    }
+
+
+def fetch_recent_metrics(limit: int = 20) -> list[dict]:
+    """Return the most recent /chat execution traces."""
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, request_id, session_id, provider, status_code,
+                       latency_ms, fallback_used, error_message, created_at
+                FROM request_metrics
+                ORDER BY id DESC
+                LIMIT %s;
+                """,
+                (limit,),
+            )
+            return cur.fetchall()
+
+
 if __name__ == "__main__":
     reset_db()
     employees = fetch_all_employees()
     print(f"Seeded {len(employees)} employees via connection pool.")
 
-    save_chat_turn(
+    record_request_metric(
+        request_id="req-demo-01",
         session_id="test-session-1",
-        user_message="Hi, I am EMP-201.",
-        assistant_reply="Hello! How can I assist you today?",
-        provider="gemini:test",
+        provider="gemini:gemini-3.5-flash-lite",
+        status_code=200,
+        latency_ms=640,
+        fallback_used=False,
     )
-    history = fetch_chat_history("test-session-1")
-    print(f"Saved & fetched {len(history)} chat messages | Sessions: {count_stored_sessions()}")
+    print("Metrics summary:", fetch_metrics_summary())
     reset_db()

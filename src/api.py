@@ -1,10 +1,11 @@
 from contextlib import asynccontextmanager
 import os
 from pathlib import Path
+import time
 from typing import Literal
 import uuid
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
@@ -16,16 +17,21 @@ from src.database import (
     fetch_access_logs,
     fetch_all_employees,
     fetch_chat_history,
+    fetch_metrics_summary,
+    fetch_recent_metrics,
     fetch_tickets,
     init_db,
+    record_request_metric,
     reset_db,
     review_access_request,
     save_chat_turn,
     seed_data,
 )
+from src.observability import log_event, log_http_request
 from src.security import (
     enforce_chat_rate_limit,
     get_chat_rate_limit,
+    get_client_ip,
     require_admin_key,
 )
 
@@ -36,8 +42,10 @@ STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 async def lifespan(_app: FastAPI):
     init_db()
     seed_data()
+    log_event("server_started", version="2.0.0")
     yield
     close_pool()
+    log_event("server_stopped")
 
 
 app = FastAPI(
@@ -45,6 +53,42 @@ app = FastAPI(
     version="2.0.0",
     lifespan=lifespan,
 )
+
+
+@app.middleware("http")
+async def observability_middleware(request: Request, call_next):
+    request_id = request.headers.get("x-request-id") or uuid.uuid4().hex[:12]
+    request.state.request_id = request_id
+    start = time.perf_counter()
+
+    try:
+        response = await call_next(request)
+    except Exception as exc:
+        latency_ms = round((time.perf_counter() - start) * 1000, 2)
+        log_http_request(
+            request_id=request_id,
+            method=request.method,
+            path=request.url.path,
+            status_code=500,
+            latency_ms=latency_ms,
+            client_ip=get_client_ip(request),
+            error=str(exc),
+        )
+        raise
+
+    latency_ms = round((time.perf_counter() - start) * 1000, 2)
+    response.headers["X-Request-ID"] = request_id
+    response.headers["X-Process-Time-Ms"] = str(latency_ms)
+
+    log_http_request(
+        request_id=request_id,
+        method=request.method,
+        path=request.url.path,
+        status_code=response.status_code,
+        latency_ms=latency_ms,
+        client_ip=get_client_ip(request),
+    )
+    return response
 
 
 class ChatRequest(BaseModel):
@@ -56,6 +100,8 @@ class ChatResponse(BaseModel):
     session_id: str
     reply: str
     provider: str
+    request_id: str
+    latency_ms: int
 
 
 class AccessReviewRequest(BaseModel):
@@ -90,25 +136,53 @@ def verify_admin():
     return {"authenticated": True}
 
 
+@app.get("/metrics")
+def get_metrics(limit: int = 20):
+    return {
+        "summary": fetch_metrics_summary(),
+        "recent": fetch_recent_metrics(limit=limit),
+    }
+
+
 @app.post(
     "/chat",
     response_model=ChatResponse,
     dependencies=[Depends(enforce_chat_rate_limit)],
 )
-def chat(req: ChatRequest):
+def chat(req: ChatRequest, request: Request):
+    request_id = getattr(request.state, "request_id", uuid.uuid4().hex[:12])
     raw_sid = (req.session_id or "").strip()
     if not raw_sid or raw_sid.lower() == "null":
         session_id = str(uuid.uuid4())
     else:
         session_id = raw_sid[:64]
 
+    primary_tag = (
+        f"{os.getenv('LLM_PROVIDER', 'gemini').strip().lower()}:"
+        f"{os.getenv('LLM_MODEL', 'gemini-3.5-flash-lite').strip().lower()}"
+    )
+
     history = fetch_chat_history(session_id, limit=40)
     agent = OpsPilotAgent(temperature=0.0, history=history)
 
+    start = time.perf_counter()
     try:
         reply = agent.send_message(req.message)
     except Exception as exc:
+        latency_ms = int((time.perf_counter() - start) * 1000)
+        record_request_metric(
+            request_id=request_id,
+            session_id=session_id,
+            provider=agent.active_provider,
+            status_code=502,
+            latency_ms=latency_ms,
+            fallback_used=False,
+            error_message=str(exc),
+        )
         raise HTTPException(status_code=502, detail=f"Agent execution failed: {exc}") from exc
+
+    latency_ms = int((time.perf_counter() - start) * 1000)
+    fallback_used = agent.active_provider.lower() != primary_tag
 
     save_chat_turn(
         session_id=session_id,
@@ -116,11 +190,21 @@ def chat(req: ChatRequest):
         assistant_reply=reply,
         provider=agent.active_provider,
     )
+    record_request_metric(
+        request_id=request_id,
+        session_id=session_id,
+        provider=agent.active_provider,
+        status_code=200,
+        latency_ms=latency_ms,
+        fallback_used=fallback_used,
+    )
 
     return ChatResponse(
         session_id=session_id,
         reply=reply,
         provider=agent.active_provider,
+        request_id=request_id,
+        latency_ms=latency_ms,
     )
 
 
@@ -173,12 +257,20 @@ def review_access(log_id: int, req: AccessReviewRequest):
                 "'pending_security_approval' status."
             ),
         )
+    log_event(
+        "hitl_review_completed",
+        log_id=log_id,
+        decision=req.decision,
+        emp_id=updated["emp_id"],
+        resource=updated["resource"],
+    )
     return {"status": "updated", "log": updated}
 
 
 @app.post("/reset-db", dependencies=[Depends(require_admin_key)])
 def reset_database():
     reset_db()
+    log_event("database_reset")
     return {
         "status": "reset",
         "message": "Database re-seeded with 10 employees and all persisted sessions cleared.",

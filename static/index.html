@@ -337,6 +337,32 @@
       main { grid-template-columns: 1fr; grid-template-rows: 1fr 1fr; }
       .chat-panel { border-right: none; border-bottom: 1px solid var(--border); }
     }
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+
+    .kpi-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+    }
+
+    .kpi-label {
+      font-size: 11px;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.4px;
+    }
+
+    .kpi-value {
+      font-size: 18px;
+      font-weight: 600;
+      margin-top: 4px;
+    }
   </style>
 </head>
 <body>
@@ -386,6 +412,9 @@
         <button class="tab" data-tab="employees">
           Employees <span id="employees-count" class="badge">0</span>
         </button>
+        <button class="tab" data-tab="metrics">
+          Metrics <span id="metrics-count" class="badge">0</span>
+        </button>
       </div>
       <div id="monitor-body" class="monitor-body"></div>
     </section>
@@ -397,7 +426,12 @@
     let sessionId = localStorage.getItem(SESSION_STORAGE_KEY) || null;
     let adminKey = sessionStorage.getItem(ADMIN_KEY_STORAGE) || "";
     let activeTab = "access";
-    let state = { access_logs: [], tickets: [], employees: [] };
+    let state = {
+      access_logs: [],
+      tickets: [],
+      employees: [],
+      metrics: { summary: {}, recent: [] },
+    };
 
     const messagesEl = document.getElementById("messages");
     const inputEl = document.getElementById("chat-input");
@@ -495,18 +529,21 @@
 
     async function refreshMonitor() {
       try {
-        const [accessRes, ticketsRes, empRes] = await Promise.all([
+        const [accessRes, ticketsRes, empRes, metricsRes] = await Promise.all([
           fetch("/access-logs"),
           fetch("/tickets"),
           fetch("/employees"),
+          fetch("/metrics"),
         ]);
         const accessData = await accessRes.json();
         const ticketsData = await ticketsRes.json();
         const empData = await empRes.json();
+        const metricsData = await metricsRes.json();
 
         state.access_logs = accessData.access_logs || [];
         state.tickets = ticketsData.tickets || [];
         state.employees = empData.employees || [];
+        state.metrics = metricsData || { summary: {}, recent: [] };
 
         const pendingCount = state.access_logs.filter(
           (l) => l.decision === "pending_security_approval"
@@ -520,6 +557,7 @@
 
         document.getElementById("tickets-count").textContent = state.tickets.length;
         document.getElementById("employees-count").textContent = state.employees.length;
+        document.getElementById("metrics-count").textContent = state.metrics.summary?.total_requests || 0;
 
         renderMonitor();
       } catch (err) {
@@ -581,6 +619,58 @@
             </div>
           `;
         }).join("");
+        return;
+      }
+
+      if (activeTab === "metrics") {
+        const s = state.metrics.summary || {};
+        const recent = state.metrics.recent || [];
+        const kpiHtml = `
+          <div class="kpi-grid">
+            <div class="kpi-card">
+              <div class="kpi-label">Total Chat Requests</div>
+              <div class="kpi-value">${s.total_requests ?? 0}</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">Success Rate</div>
+              <div class="kpi-value" style="color:#6ee7b7;">${s.success_rate_pct ?? 100}%</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">Avg / P95 Latency</div>
+              <div class="kpi-value">${s.avg_latency_ms ?? 0}ms / ${s.p95_latency_ms ?? 0}ms</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">Errors / Fallbacks</div>
+              <div class="kpi-value">${s.error_count ?? 0} / ${s.fallback_count ?? 0}</div>
+            </div>
+          </div>
+        `;
+
+        if (!recent.length) {
+          monitorBody.innerHTML = `${kpiHtml}<div class="empty">No chat telemetry recorded yet. Send a message on the left.</div>`;
+          return;
+        }
+
+        const tracesHtml = recent.map((m) => {
+          const ok = m.status_code < 400;
+          const badgeClass = ok ? "status-granted" : "status-denied";
+          const fbNote = m.fallback_used ? " · FALLBACK" : "";
+          const errHtml = m.error_message
+            ? `<div class="card-reason" style="color:#fca5a5;">${escapeHtml(m.error_message)}</div>`
+            : "";
+          return `
+            <div class="card">
+              <div class="card-top">
+                <strong><code>${escapeHtml(m.request_id)}</code> &middot; ${escapeHtml(m.provider)}${fbNote}</strong>
+                <span class="status ${badgeClass}">${m.status_code} &middot; ${m.latency_ms}ms</span>
+              </div>
+              <div class="card-reason">Session: ${escapeHtml(String(m.session_id).slice(0, 12))}...</div>
+              ${errHtml}
+            </div>
+          `;
+        }).join("");
+
+        monitorBody.innerHTML = `${kpiHtml}${tracesHtml}`;
         return;
       }
 
@@ -666,7 +756,11 @@
         } else {
           sessionId = data.session_id;
           localStorage.setItem(SESSION_STORAGE_KEY, sessionId);
-          appendMessage("bot", data.reply, `OpsPilot AI (${data.provider})`);
+          appendMessage(
+            "bot",
+            data.reply,
+            `OpsPilot AI (${data.provider} · ${data.latency_ms}ms · #${data.request_id})`
+          );
         }
         await refreshMonitor();
       } catch (err) {
@@ -749,7 +843,7 @@
       sessionId = null;
       localStorage.removeItem(SESSION_STORAGE_KEY);
       messagesEl.innerHTML = "";
-      appendMessage("bot", "Database reset to 10 seed employees. All tickets, logs, and chat sessions cleared.", "System");
+      appendMessage("bot", "Database reset to 10 seed employees. All tickets, logs, metrics, and sessions cleared.", "System");
       await refreshMonitor();
     });
 

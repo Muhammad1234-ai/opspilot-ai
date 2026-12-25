@@ -30,13 +30,17 @@ def get_pool() -> ConnectionPool:
     """Lazy-initialize and return the shared PostgreSQL connection pool."""
     global _pool
     if _pool is None:
-        database_url = os.getenv("DATABASE_URL")
+        database_url = os.getenv("DATABASE_URL", "").strip()
         if not database_url:
             raise ValueError("DATABASE_URL is not set in .env")
+        if database_url.startswith("postgres://"):
+            database_url = database_url.replace("postgres://", "postgresql://", 1)
         _pool = ConnectionPool(
             conninfo=database_url,
             min_size=1,
             max_size=10,
+            max_idle=240,
+            check=ConnectionPool.check_connection,
             kwargs={"row_factory": dict_row},
             open=True,
         )

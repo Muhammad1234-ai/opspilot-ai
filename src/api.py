@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Literal
 import uuid
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
@@ -22,6 +22,11 @@ from src.database import (
     review_access_request,
     save_chat_turn,
     seed_data,
+)
+from src.security import (
+    enforce_chat_rate_limit,
+    get_chat_rate_limit,
+    require_admin_key,
 )
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
@@ -75,10 +80,21 @@ def health():
         "model": os.getenv("LLM_MODEL", "gemini-3.5-flash-lite"),
         "fallback_provider": os.getenv("FALLBACK_LLM_PROVIDER", "") or None,
         "stored_sessions": count_stored_sessions(),
+        "admin_auth_enabled": bool(os.getenv("ADMIN_API_KEY", "").strip()),
+        "chat_rate_limit_per_min": get_chat_rate_limit(),
     }
 
 
-@app.post("/chat", response_model=ChatResponse)
+@app.get("/admin/verify", dependencies=[Depends(require_admin_key)])
+def verify_admin():
+    return {"authenticated": True}
+
+
+@app.post(
+    "/chat",
+    response_model=ChatResponse,
+    dependencies=[Depends(enforce_chat_rate_limit)],
+)
 def chat(req: ChatRequest):
     raw_sid = (req.session_id or "").strip()
     if not raw_sid or raw_sid.lower() == "null":
@@ -139,7 +155,10 @@ def list_access_logs(limit: int = 30):
     return {"access_logs": fetch_access_logs(limit=limit)}
 
 
-@app.post("/access-logs/{log_id}/review")
+@app.post(
+    "/access-logs/{log_id}/review",
+    dependencies=[Depends(require_admin_key)],
+)
 def review_access(log_id: int, req: AccessReviewRequest):
     updated = review_access_request(
         log_id=log_id,
@@ -157,7 +176,7 @@ def review_access(log_id: int, req: AccessReviewRequest):
     return {"status": "updated", "log": updated}
 
 
-@app.post("/reset-db")
+@app.post("/reset-db", dependencies=[Depends(require_admin_key)])
 def reset_database():
     reset_db()
     return {

@@ -350,6 +350,7 @@
     </div>
     <div class="header-actions">
       <span id="provider-pill" class="pill">Model: loading...</span>
+      <button id="admin-auth-btn">Admin: Locked</button>
       <button id="new-chat-btn">New Chat</button>
       <button id="reset-db-btn" class="btn-danger">Reset DB</button>
     </div>
@@ -392,7 +393,9 @@
 
   <script>
     const SESSION_STORAGE_KEY = "opspilot_session_id";
+    const ADMIN_KEY_STORAGE = "opspilot_admin_key";
     let sessionId = localStorage.getItem(SESSION_STORAGE_KEY) || null;
+    let adminKey = sessionStorage.getItem(ADMIN_KEY_STORAGE) || "";
     let activeTab = "access";
     let state = { access_logs: [], tickets: [], employees: [] };
 
@@ -401,6 +404,7 @@
     const sendBtn = document.getElementById("send-btn");
     const monitorBody = document.getElementById("monitor-body");
     const providerPill = document.getElementById("provider-pill");
+    const adminAuthBtn = document.getElementById("admin-auth-btn");
 
     function escapeHtml(str) {
       return String(str ?? "")
@@ -408,6 +412,24 @@
         .replace(/</g, "&lt;")
         .replace(/>/g, "&gt;")
         .replace(/"/g, "&quot;");
+    }
+
+    function updateAdminButton() {
+      if (adminKey) {
+        adminAuthBtn.textContent = "Admin: Unlocked";
+        adminAuthBtn.classList.add("btn-approve");
+      } else {
+        adminAuthBtn.textContent = "Admin: Locked";
+        adminAuthBtn.classList.remove("btn-approve");
+      }
+    }
+
+    function adminHeaders(extra = {}) {
+      const headers = { ...extra };
+      if (adminKey) {
+        headers["X-Admin-Key"] = adminKey;
+      }
+      return headers;
     }
 
     function appendMessage(role, text, meta = "") {
@@ -432,7 +454,7 @@
         const res = await fetch("/health");
         const data = await res.json();
         const fb = data.fallback_provider ? ` + fallback` : "";
-        providerPill.textContent = `${data.provider}: ${data.model}${fb}`;
+        providerPill.textContent = `${data.provider}: ${data.model}${fb} · ${data.chat_rate_limit_per_min}/min`;
       } catch {
         providerPill.textContent = "Server offline";
       }
@@ -595,10 +617,14 @@
       try {
         const res = await fetch(`/access-logs/${logId}/review`, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: adminHeaders({ "Content-Type": "application/json" }),
           body: JSON.stringify({ decision, reviewer_note: note }),
         });
         const data = await res.json();
+        if (res.status === 401 || res.status === 403) {
+          alert(`Blocked (${res.status}): ${data.detail}\nClick "Admin: Locked" in the top bar to authenticate.`);
+          return;
+        }
         if (!res.ok) {
           alert(data.detail || "Review failed.");
           return;
@@ -633,7 +659,9 @@
         const data = await res.json();
         thinking.remove();
 
-        if (!res.ok) {
+        if (res.status === 429) {
+          appendMessage("bot", `Rate Limit (429): ${data.detail}`, "Security Guard");
+        } else if (!res.ok) {
           appendMessage("bot", `Error: ${data.detail || res.statusText}`, "System");
         } else {
           sessionId = data.session_id;
@@ -649,6 +677,36 @@
         inputEl.focus();
       }
     }
+
+    adminAuthBtn.addEventListener("click", async () => {
+      if (adminKey) {
+        adminKey = "";
+        sessionStorage.removeItem(ADMIN_KEY_STORAGE);
+        updateAdminButton();
+        appendMessage("bot", "Admin console locked.", "Security");
+        return;
+      }
+
+      const entered = prompt("Enter Security Admin Key (X-Admin-Key):");
+      if (!entered) return;
+
+      try {
+        const res = await fetch("/admin/verify", {
+          headers: { "X-Admin-Key": entered.trim() },
+        });
+        if (!res.ok) {
+          const data = await res.json();
+          alert(`Authentication failed (${res.status}): ${data.detail}`);
+          return;
+        }
+        adminKey = entered.trim();
+        sessionStorage.setItem(ADMIN_KEY_STORAGE, adminKey);
+        updateAdminButton();
+        appendMessage("bot", "Security Admin console unlocked for this browser tab.", "Security");
+      } catch (err) {
+        alert("Verification error: " + err);
+      }
+    });
 
     document.getElementById("chat-form").addEventListener("submit", (e) => {
       e.preventDefault();
@@ -679,7 +737,15 @@
     });
 
     document.getElementById("reset-db-btn").addEventListener("click", async () => {
-      await fetch("/reset-db", { method: "POST" });
+      const res = await fetch("/reset-db", {
+        method: "POST",
+        headers: adminHeaders(),
+      });
+      const data = await res.json();
+      if (res.status === 401 || res.status === 403) {
+        alert(`Blocked (${res.status}): ${data.detail}\nClick "Admin: Locked" in the top bar to authenticate.`);
+        return;
+      }
       sessionId = null;
       localStorage.removeItem(SESSION_STORAGE_KEY);
       messagesEl.innerHTML = "";
@@ -687,6 +753,7 @@
       await refreshMonitor();
     });
 
+    updateAdminButton();
     loadHealth();
     restoreSession();
     refreshMonitor();

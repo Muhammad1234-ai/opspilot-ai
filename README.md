@@ -1,5 +1,19 @@
 # OpsPilot AI — Enterprise IT Helpdesk & RBAC Access Control Agent
 
+## Live Demo
+
+- **Web UI:** https://opspilot-ai-zcxj.onrender.com
+- **API Docs (Swagger):** https://opspilot-ai-zcxj.onrender.com/docs
+- **Health Check:** https://opspilot-ai-zcxj.onrender.com/health
+
+> **Note:** Hosted on Render's free tier backed by Neon Serverless PostgreSQL (Frankfurt). If the service has been idle, the first request may take ~50 seconds to wake up.
+
+### Production Stack (v2.0)
+- **Backend:** Python 3.13, FastAPI, Pydantic, `psycopg` + `psycopg_pool` (resilient connection checks)
+- **Database:** Neon Serverless PostgreSQL (`employees`, `access_logs`, `tickets`, `metrics`)
+- **AI & Security:** Model-agnostic LLM provider (Gemini), RAG IT Policy search, RBAC + Human-in-the-Loop (HITL) Admin Console, per-IP rate limiting
+- **DevOps:** Docker (dynamic `$PORT`), GitHub Actions CI (`ruff` + `pytest`), Render Auto-Deploy
+
 Production-style AI engineering project for internal IT support triage, deterministic Role-Based Access Control (RBAC), Human-in-the-Loop (HITL) security approvals, and Agentic RAG over internal IT policies.
 
 ## Architecture

@@ -363,6 +363,14 @@
       font-weight: 600;
       margin-top: 4px;
     }
+
+    code {
+    background: rgba(148, 163, 184, 0.18);
+    padding: 2px 6px;
+    border-radius: 4px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.9em;
+    }
   </style>
 </head>
 <body>
@@ -466,6 +474,19 @@
       return headers;
     }
 
+    function formatMessage(text) {
+        const escaped = String(text)
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+            .replace(/"/g, "&quot;")
+            .replace(/'/g, "&#39;");
+
+        return escaped
+            .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
+            .replace(/`([^`]+)`/g, "<code>$1</code>");
+        }
+
     function appendMessage(role, text, meta = "") {
       const div = document.createElement("div");
       div.className = `msg ${role}`;
@@ -476,7 +497,11 @@
         div.appendChild(metaEl);
       }
       const bodyEl = document.createElement("div");
-      bodyEl.textContent = text;
+      if (role === "user") {
+        bodyEl.textContent = text;
+        } else {
+        bodyEl.innerHTML = formatMessage(text);
+        }
       div.appendChild(bodyEl);
       messagesEl.appendChild(div);
       messagesEl.scrollTop = messagesEl.scrollHeight;

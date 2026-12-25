@@ -270,6 +270,16 @@ class FallbackProvider(BaseLLMProvider):
             else primary.label
         )
 
+    def seed_history(self, history: list[dict]) -> None:
+        self._history = [
+            {"role": msg["role"], "content": msg["content"]}
+            for msg in history
+            if msg.get("role") in ("user", "assistant")
+        ]
+        if self._history:
+            self._primary.seed_history(self._history)
+        self._primary_stale = False
+
     def send_message(self, user_message: str) -> str:
         try:
             if self._primary_stale:

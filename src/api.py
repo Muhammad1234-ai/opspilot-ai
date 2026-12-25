@@ -10,18 +10,21 @@ from pydantic import BaseModel, Field
 
 from src.agent import OpsPilotAgent
 from src.database import (
+    close_pool,
+    count_stored_sessions,
+    delete_chat_history,
     fetch_access_logs,
     fetch_all_employees,
+    fetch_chat_history,
     fetch_tickets,
     init_db,
     reset_db,
     review_access_request,
+    save_chat_turn,
     seed_data,
 )
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
-
-sessions: dict[str, OpsPilotAgent] = {}
 
 
 @asynccontextmanager
@@ -29,11 +32,12 @@ async def lifespan(_app: FastAPI):
     init_db()
     seed_data()
     yield
+    close_pool()
 
 
 app = FastAPI(
     title="OpsPilot AI — IT Helpdesk & RBAC Agent",
-    version="1.0.0",
+    version="2.0.0",
     lifespan=lifespan,
 )
 
@@ -66,10 +70,11 @@ def serve_ui():
 def health():
     return {
         "status": "ok",
+        "version": "2.0.0",
         "provider": os.getenv("LLM_PROVIDER", "gemini"),
         "model": os.getenv("LLM_MODEL", "gemini-3.5-flash-lite"),
         "fallback_provider": os.getenv("FALLBACK_LLM_PROVIDER", "") or None,
-        "active_sessions": len(sessions),
+        "stored_sessions": count_stored_sessions(),
     }
 
 
@@ -79,17 +84,22 @@ def chat(req: ChatRequest):
     if not raw_sid or raw_sid.lower() == "null":
         session_id = str(uuid.uuid4())
     else:
-        session_id = raw_sid
+        session_id = raw_sid[:64]
 
-    agent = sessions.get(session_id)
-    if agent is None:
-        agent = OpsPilotAgent(temperature=0.0)
-        sessions[session_id] = agent
+    history = fetch_chat_history(session_id, limit=40)
+    agent = OpsPilotAgent(temperature=0.0, history=history)
 
     try:
         reply = agent.send_message(req.message)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Agent execution failed: {exc}") from exc
+
+    save_chat_turn(
+        session_id=session_id,
+        user_message=req.message,
+        assistant_reply=reply,
+        provider=agent.active_provider,
+    )
 
     return ChatResponse(
         session_id=session_id,
@@ -98,10 +108,20 @@ def chat(req: ChatRequest):
     )
 
 
+@app.get("/sessions/{session_id}/messages")
+def get_session_messages(session_id: str, limit: int = 40):
+    messages = fetch_chat_history(session_id, limit=limit)
+    return {"session_id": session_id, "messages": messages}
+
+
 @app.delete("/sessions/{session_id}")
 def clear_session(session_id: str):
-    removed = sessions.pop(session_id, None) is not None
-    return {"session_id": session_id, "cleared": removed}
+    deleted_count = delete_chat_history(session_id)
+    return {
+        "session_id": session_id,
+        "cleared": deleted_count > 0,
+        "deleted_messages": deleted_count,
+    }
 
 
 @app.get("/employees")
@@ -140,8 +160,7 @@ def review_access(log_id: int, req: AccessReviewRequest):
 @app.post("/reset-db")
 def reset_database():
     reset_db()
-    sessions.clear()
     return {
         "status": "reset",
-        "message": "Database re-seeded with 10 employees and chat sessions cleared.",
+        "message": "Database re-seeded with 10 employees and all persisted sessions cleared.",
     }

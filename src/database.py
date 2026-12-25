@@ -1,8 +1,9 @@
+import atexit
 import os
 
 from dotenv import load_dotenv
-import psycopg
 from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
 
 load_dotenv()
 
@@ -22,17 +23,44 @@ SEED_EMPLOYEES = [
     ("EMP-302", "Timur Nurmatov", "Lead Security Architect", "Security", 3),
 ]
 
+_pool: ConnectionPool | None = None
 
-def get_connection() -> psycopg.Connection:
-    """Create a PostgreSQL connection returning rows as dictionaries."""
-    database_url = os.getenv("DATABASE_URL")
-    if not database_url:
-        raise ValueError("DATABASE_URL is not set in .env")
-    return psycopg.connect(database_url, row_factory=dict_row)
+
+def get_pool() -> ConnectionPool:
+    """Lazy-initialize and return the shared PostgreSQL connection pool."""
+    global _pool
+    if _pool is None:
+        database_url = os.getenv("DATABASE_URL")
+        if not database_url:
+            raise ValueError("DATABASE_URL is not set in .env")
+        _pool = ConnectionPool(
+            conninfo=database_url,
+            min_size=1,
+            max_size=10,
+            kwargs={"row_factory": dict_row},
+            open=True,
+        )
+    return _pool
+
+
+def close_pool() -> None:
+    """Close the shared connection pool cleanly on shutdown."""
+    global _pool
+    if _pool is not None:
+        _pool.close()
+        _pool = None
+
+
+atexit.register(close_pool)
+
+
+def get_connection():
+    """Borrow a pooled PostgreSQL connection with dict_row and transaction context."""
+    return get_pool().connection()
 
 
 def init_db() -> None:
-    """Create employees, tickets, and access_logs tables if they do not exist."""
+    """Create employees, tickets, access_logs, and chat_messages tables if missing."""
     with get_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -72,6 +100,24 @@ def init_db() -> None:
                 );
                 """
             )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS chat_messages (
+                    id SERIAL PRIMARY KEY,
+                    session_id VARCHAR(64) NOT NULL,
+                    role VARCHAR(16) NOT NULL CHECK (role IN ('user', 'assistant')),
+                    content TEXT NOT NULL,
+                    provider VARCHAR(100),
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+                """
+            )
+            cur.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_chat_messages_session_id
+                ON chat_messages (session_id, id);
+                """
+            )
 
 
 def seed_data() -> None:
@@ -94,7 +140,8 @@ def reset_db() -> None:
     with get_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "TRUNCATE TABLE tickets, access_logs, employees RESTART IDENTITY CASCADE;"
+                "TRUNCATE TABLE tickets, access_logs, chat_messages, employees "
+                "RESTART IDENTITY CASCADE;"
             )
     seed_data()
 
@@ -203,6 +250,7 @@ def fetch_access_logs(limit: int = 20) -> list[dict]:
             )
             return cur.fetchall()
 
+
 def review_access_request(
     log_id: int,
     decision: str,
@@ -234,25 +282,82 @@ def review_access_request(
             return cur.fetchone()
 
 
+def save_chat_turn(
+    session_id: str,
+    user_message: str,
+    assistant_reply: str,
+    provider: str,
+) -> None:
+    """Persist a completed user/assistant turn atomically in PostgreSQL."""
+    clean_sid = session_id.strip()[:64]
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.executemany(
+                """
+                INSERT INTO chat_messages (session_id, role, content, provider)
+                VALUES (%s, %s, %s, %s);
+                """,
+                [
+                    (clean_sid, "user", user_message, None),
+                    (clean_sid, "assistant", assistant_reply, provider[:100]),
+                ],
+            )
+
+
+def fetch_chat_history(session_id: str, limit: int = 40) -> list[dict]:
+    """Return the most recent messages for a session in chronological order."""
+    clean_sid = session_id.strip()[:64]
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, session_id, role, content, provider, created_at
+                FROM (
+                    SELECT id, session_id, role, content, provider, created_at
+                    FROM chat_messages
+                    WHERE session_id = %s
+                    ORDER BY id DESC
+                    LIMIT %s
+                ) AS recent
+                ORDER BY id ASC;
+                """,
+                (clean_sid, limit),
+            )
+            return cur.fetchall()
+
+
+def delete_chat_history(session_id: str) -> int:
+    """Delete all persisted messages for a session and return deleted row count."""
+    clean_sid = session_id.strip()[:64]
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM chat_messages WHERE session_id = %s;",
+                (clean_sid,),
+            )
+            return cur.rowcount
+
+
+def count_stored_sessions() -> int:
+    """Return the number of distinct chat sessions persisted in PostgreSQL."""
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(DISTINCT session_id) AS total FROM chat_messages;")
+            row = cur.fetchone()
+            return int(row["total"]) if row else 0
+
+
 if __name__ == "__main__":
     reset_db()
     employees = fetch_all_employees()
-    print(f"Seeded {len(employees)} employees.")
-    print("Sample employee:", fetch_employee("EMP-301"))
+    print(f"Seeded {len(employees)} employees via connection pool.")
 
-    sample_ticket = create_ticket(
-        emp_id="EMP-201",
-        category="Infrastructure",
-        priority="P1",
-        summary="Production payment API returning HTTP 500 for all users.",
-        assigned_team="DevOps",
+    save_chat_turn(
+        session_id="test-session-1",
+        user_message="Hi, I am EMP-201.",
+        assistant_reply="Hello! How can I assist you today?",
+        provider="gemini:test",
     )
-    print("Created ticket:", sample_ticket)
-
-    sample_log = log_access_decision(
-        emp_id="EMP-101",
-        resource="prod_db",
-        decision="denied",
-        reason="Clearance level 1 is insufficient for production database access.",
-    )
-    print("Logged access:", sample_log)
+    history = fetch_chat_history("test-session-1")
+    print(f"Saved & fetched {len(history)} chat messages | Sessions: {count_stored_sessions()}")
+    reset_db()

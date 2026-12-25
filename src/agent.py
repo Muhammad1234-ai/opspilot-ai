@@ -38,12 +38,18 @@ Use `search_it_policy` whenever answering IT policy, SLA, VPN, password/MFA, har
 class OpsPilotAgent:
     """Model-agnostic IT Helpdesk & RBAC Access Control agent."""
 
-    def __init__(self, temperature: float = 0.0) -> None:
+    def __init__(
+        self,
+        temperature: float = 0.0,
+        history: list[dict] | None = None,
+    ) -> None:
         self._provider = create_provider(
             system_instruction=SYSTEM_INSTRUCTION,
             tools=AVAILABLE_TOOLS,
             temperature=temperature,
         )
+        if history:
+            self._provider.seed_history(history)
 
     @property
     def provider_label(self) -> str:

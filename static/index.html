@@ -391,7 +391,8 @@
   </main>
 
   <script>
-    let sessionId = null;
+    const SESSION_STORAGE_KEY = "opspilot_session_id";
+    let sessionId = localStorage.getItem(SESSION_STORAGE_KEY) || null;
     let activeTab = "access";
     let state = { access_logs: [], tickets: [], employees: [] };
 
@@ -434,6 +435,39 @@
         providerPill.textContent = `${data.provider}: ${data.model}${fb}`;
       } catch {
         providerPill.textContent = "Server offline";
+      }
+    }
+
+    async function restoreSession() {
+      messagesEl.innerHTML = "";
+      if (!sessionId) {
+        appendMessage("bot", "OpsPilot AI is online. Use the quick scenarios above or type your request below.", "System");
+        return;
+      }
+
+      try {
+        const res = await fetch(`/sessions/${encodeURIComponent(sessionId)}/messages`);
+        const data = await res.json();
+        const msgs = data.messages || [];
+
+        if (!msgs.length) {
+          localStorage.removeItem(SESSION_STORAGE_KEY);
+          sessionId = null;
+          appendMessage("bot", "OpsPilot AI is online. Use the quick scenarios above or type your request below.", "System");
+          return;
+        }
+
+        appendMessage("bot", `Restored session (${msgs.length} persisted messages from PostgreSQL).`, "System");
+        for (const m of msgs) {
+          if (m.role === "user") {
+            appendMessage("user", m.content);
+          } else {
+            const label = m.provider ? `OpsPilot AI (${m.provider})` : "OpsPilot AI";
+            appendMessage("bot", m.content, label);
+          }
+        }
+      } catch {
+        appendMessage("bot", "OpsPilot AI is online. Use the quick scenarios above or type your request below.", "System");
       }
     }
 
@@ -603,6 +637,7 @@
           appendMessage("bot", `Error: ${data.detail || res.statusText}`, "System");
         } else {
           sessionId = data.session_id;
+          localStorage.setItem(SESSION_STORAGE_KEY, sessionId);
           appendMessage("bot", data.reply, `OpsPilot AI (${data.provider})`);
         }
         await refreshMonitor();
@@ -635,9 +670,10 @@
 
     document.getElementById("new-chat-btn").addEventListener("click", async () => {
       if (sessionId) {
-        await fetch(`/sessions/${sessionId}`, { method: "DELETE" });
+        await fetch(`/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" });
       }
       sessionId = null;
+      localStorage.removeItem(SESSION_STORAGE_KEY);
       messagesEl.innerHTML = "";
       appendMessage("bot", "New session started. How can OpsPilot AI help you today?", "System");
     });
@@ -645,13 +681,14 @@
     document.getElementById("reset-db-btn").addEventListener("click", async () => {
       await fetch("/reset-db", { method: "POST" });
       sessionId = null;
+      localStorage.removeItem(SESSION_STORAGE_KEY);
       messagesEl.innerHTML = "";
-      appendMessage("bot", "Database reset to 10 seed employees. All tickets and access logs cleared.", "System");
+      appendMessage("bot", "Database reset to 10 seed employees. All tickets, logs, and chat sessions cleared.", "System");
       await refreshMonitor();
     });
 
-    appendMessage("bot", "OpsPilot AI is online. Use the quick scenarios above or type your request below.", "System");
     loadHealth();
+    restoreSession();
     refreshMonitor();
   </script>
 </body>
